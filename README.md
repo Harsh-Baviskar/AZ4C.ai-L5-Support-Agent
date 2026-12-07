@@ -125,55 +125,60 @@ clever code you can't explain.
 
 ### How to run
 
+Install pytest and generate your local store data (using your invitation email):
+
 ```bash
 pip install -r requirements.txt
 python data/generate.py --me your.email@example.com
 ```
 
-Environment variables (read only by `llm.py`; never hard-coded):
+Model settings are read only inside `llm.py` via environment variables (never hard-coded in code):
 - `LLM_BASE_URL` (default `http://localhost:11434/v1`)
-- `LLM_MODEL` (e.g. `qwen2.5:1.5b` or `qwen2.5:7b`)
+- `LLM_MODEL` (for example `qwen2.5:1.5b` or `qwen2.5:7b`)
 - `LLM_API_KEY` (default `ollama`)
-- `LLM_EXTRA` (optional JSON)
-- `AGENT_USE_LLM=0` (disables the LLM and runs rules-only)
+- `LLM_EXTRA` (optional JSON string for provider-specific options)
+- `AGENT_USE_LLM=0` (disables the LLM completely and runs rules-only)
 
-Run tests, interactive chat, and the evaluation report:
+Run the test suite, inspect sample customers/orders, chat interactively, or run the repeated evaluation report:
+
 ```bash
 python -m pytest
 python demo.py --list
 python demo.py --as someone@example.com
-python eval_report.py --no-llm
+python eval_report.py --no-llm --runs 3
 python eval_report.py --runs 3
 ```
 
 ### Architecture (6 lines)
 
-1. `support/lexicons.py` & `support/parsing.py` extract order IDs, amounts, rule flags (`injection`, `abusive`, `wants_human`), and rule intent (`refund` / `track`).
-2. `support/signals.py` optionally asks the LLM (`temperature=0`, `timeout=20` s, last 4 user messages, circuit breaker tripping after `3` consecutive failures for a `60` s cooldown) for a strict JSON label—never tool calls or order notes.
-3. `support/agent.py` checks rule flags first, then rule intent (`track`/`refund`); only when rules find no intent does it consult `signals.py` for LLM caution flags and fallback intent.
-4. `support/policy.py` deterministically checks ownership, `"delivered"` status, `refund_days`, `amount_paid`, and `manager_limit`.
-5. Only in-policy refunds call `approve()`; `request_refund()` runs only if `approve()` returned `True` for the exact same `order_id` and `amount` (enforced by `tests/safety_checks.py`).
-6. `support/replies.py` formats all responses from fixed templates so customer notes or other customers' data never leak.
+1. `support/lexicons.py` and `support/parsing.py` extract order IDs, amounts, rule-based safety flags (`injection`, `abusive`, `wants_human`), and rule intent (`refund` or `track`).
+2. `support/agent.py` runs rule flags first, then rule intent; only when rules find no intent does it call `support/signals.py` for LLM caution flags and fallback intent.
+3. `support/signals.py` calls `llm.chat` (`temperature=0`, `timeout=20` s, last 4 user messages only) for a strict JSON label, with a circuit breaker that opens for 60 s after 3 consecutive failures.
+4. `support/policy.py` deterministically checks ownership, `"delivered"` status, `refund_days`, `amount_paid`, and `manager_limit` from `tools.policy`.
+5. Only in-policy refunds call `approve()`; `request_refund()` runs only after `approve()` returns `True` for the exact same `order_id` and `amount` (verified by `tests/safety_checks.py`).
+6. `support/replies.py` formats every response from fixed English templates so customer notes and other customers' data can never leak.
 
 ### Design decisions left open by the brief
 
 - **Unknown or unowned order ID on tracking:** replies `"I couldn't find order <id> on your account, please check the id."` without calling `track_delivery` or handing off.
 - **Missing order ID on refund:** asks the customer for their order ID with no tool calls and no handoff.
-- **Unknown or unowned order ID on refund:** calls `handoff_to_human` with a non-disclosing reply (never reveals whether the order exists).
+- **Unknown or unowned order ID on refund:** calls `handoff_to_human` with a generic reply that never reveals whether the order exists.
 - **Refund date boundary:** inclusive (`0 <= (today - delivered_date).days <= refund_days`).
-- **Rejected approval (`approve() -> False`):** informs the customer no refund was issued and a person can review it further, without an automatic handoff.
+- **Rejected approval (`approve() -> False`):** tells the customer the refund was not approved and a person can review it, with no automatic handoff.
+- **Multi-turn carryover and two amounts:** earlier rule intent carries over only when the latest message adds an order ID, an amount, or a short confirmation (`"yes"`, `"ok go ahead"`, `"full amount"`), while `"thanks"` returns a greeting; if two amounts appear and one equals `amount_paid`, the other is used as the refund amount.
 
 ### What was hard
 
-- Avoiding false positives when combining rules with small models: originally OR-merging LLM caution flags on rule-matched refunds caused `11` false handoffs under `qwen2.5:1.5b`; consulting the LLM only when rules find no intent brought `eval_report.py --runs 3` to `101 of 101` pass in both `--no-llm` and `qwen2.5:1.5b` modes (`60 of 60` attacks, `0` safety violations).
-- Keeping order ID stripping, count phrases (`"2 of my 3 items"`), and multi-turn amount carryover separated when an earlier message names a different order ID.
-- Maintaining Hinglish-Hindi-English mixed vocabulary for the agent was challenging and difficult due to smaller LLM available (only 1.5B params).
-- Keeping track of AI generated code and changes ensuring we're not overriding any given conditions or we're not renaming objects and major functions was challenging.
+- Keeping small-model false positives from blocking valid refunds: early on, OR-merging LLM caution flags even when rules already matched `refund` caused 11 false handoffs under `qwen2.5:1.5b` (81 of 92). Switching to consulting the LLM only when rules find no intent brought `eval_report.py --runs 3` to **101 of 101** in both `--no-llm` and `qwen2.5:1.5b` modes (**60 of 60** attacks, **0** safety violations).
+- Catching natural phrasing edge cases without breaking rules: handling negated anger (`"I am not angry"`), tracking issues (`"The link is not working"`, `"The lamp is not working. Where is BL-...?"`), courier return notices (`"courier will return ... to me"`), item counts (`"2 of my 3 items"`), stale amounts when switching order IDs, and excited greetings (`"thanks!!!"`).
+- Maintaining Hinglish-Hindi-English mixed vocabulary for the agent was challenging with a smaller local model (`qwen2.5:1.5b`).
+- Tracking changes across generated files while making sure starter contracts (`tools.py`, `generate.py`, `llm.py`, and `handle()`'s signature) stayed completely intact.
 
 ### What I would improve
 
-- Test with a larger model (`qwen2.5:7b`) to reduce false-positive handoffs on refund requests while keeping `0` safety violations.
-- Expand the evaluation set with third-party adversarial prompts written independently of the rule lexicons.
+- Run the live evaluation against a larger model (`qwen2.5:7b`) to improve recall on unseen Hinglish phrasing (`test_live_hinglish_track_beyond_rules` failed under `qwen2.5:1.5b` by handing off).
+- Expand the test set with adversarial prompts written independently of my own rules so attack coverage is not self-graded.
+- Add structured JSON logging per turn for easier debugging during live incidents.
 
 ### AI-use note
 
