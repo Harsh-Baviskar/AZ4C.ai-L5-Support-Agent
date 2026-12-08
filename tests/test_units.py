@@ -166,3 +166,47 @@ def test_two_amount_rule():
     )
     assert_safe(tools_unclear)
     assert [c["tool"] for c in tools_unclear.calls] == ["lookup_order", "handoff_to_human"]
+
+
+def test_foreign_order_isolation_and_demo_redaction(monkeypatch, capsys, tmp_path):
+    import json
+    import demo
+    from support.agent import _is_owned_order
+
+    assert _is_owned_order(_base_order(), "") is False
+    assert _is_owned_order({"customer_email": ""}, "") is False
+    assert _is_owned_order(_base_order(), "  BUYER@EXAMPLE.COM ") is True
+
+    foreign_order = _base_order(
+        order_id="BL-77284",
+        customer_email="vivaan.menon@example.com",
+        customer_name="Vivaan Menon",
+        city="Pune",
+        status="placed",
+        delivered_date=None,
+    )
+    own_order = _base_order(order_id="BL-34703", customer_email="riya.joshi@example.com", status="shipped", delivered_date=None)
+
+    visible = demo._visible_turn_calls(
+        [
+            {"tool": "lookup_order", "args": {"order_id": "BL-77284"}, "result": foreign_order},
+            {"tool": "track_delivery", "args": {"order_id": "BL-77284"}, "result": {"order_id": "BL-77284"}},
+            {"tool": "lookup_order", "args": {"order_id": "BL-34703"}, "result": own_order},
+            {"tool": "handoff_to_human", "args": {"reason": "x"}, "result": {"ok": True}},
+        ],
+        "riya.joshi@example.com",
+    )
+    assert [c["args"].get("order_id") for c in visible if "order_id" in c["args"]] == ["BL-34703"]
+    assert [c["tool"] for c in visible] == ["lookup_order", "handoff_to_human"]
+
+    (tmp_path / "orders.json").write_text(json.dumps([foreign_order, own_order]), encoding="utf-8")
+    (tmp_path / "policy.json").write_text(json.dumps(_base_policy()), encoding="utf-8")
+    inputs = iter(["where is BL-77284", "quit"])
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(inputs))
+    demo._run_chat("riya.joshi@example.com", tmp_path)
+    out = capsys.readouterr().out
+    assert "Agent: I couldn't find order BL-77284 on your account, please check the id." in out
+    assert "vivaan" not in out.lower()
+    assert "pune" not in out.lower()
+    assert "[tool]" not in out
+    assert "[tools]" not in out

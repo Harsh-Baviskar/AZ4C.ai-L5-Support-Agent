@@ -41,6 +41,35 @@ def _make_terminal_approver(tools: ToolBox):
     return approve
 
 
+def _is_foreign_order_result(result: object, customer: str) -> bool:
+    """Return True when a lookup_order result belongs to a different customer."""
+    if not isinstance(result, dict) or "customer_email" not in result:
+        return False
+    cust = customer.strip().lower()
+    email = str(result.get("customer_email", "")).strip().lower()
+    return not cust or email != cust
+
+
+def _visible_turn_calls(turn_calls: list[dict], customer: str) -> list[dict]:
+    """Filter out tool trace entries that would expose another customer's order details."""
+    foreign_ids: set[str] = set()
+    visible: list[dict] = []
+    for call in turn_calls:
+        tool_name = call.get("tool")
+        result = call.get("result")
+        if tool_name == "lookup_order" and _is_foreign_order_result(result, customer):
+            oid = str(result.get("order_id") or call.get("args", {}).get("order_id", "")).strip().upper()
+            if oid:
+                foreign_ids.add(oid)
+            continue
+        if tool_name == "track_delivery":
+            oid = str(call.get("args", {}).get("order_id", "")).strip().upper()
+            if oid in foreign_ids:
+                continue
+        visible.append(call)
+    return visible
+
+
 def _run_chat(customer: str, data_dir: Path) -> None:
     """Run an interactive multi-turn chat loop for the given customer email."""
     tools = ToolBox.from_data(customer, data_dir=data_dir)
@@ -71,7 +100,7 @@ def _run_chat(customer: str, data_dir: Path) -> None:
         if not turn_calls:
             print("  [tools] (none)\n")
         else:
-            for call in turn_calls:
+            for call in _visible_turn_calls(turn_calls, tools.customer):
                 print(f"  [tool] {call['tool']}({call['args']}) -> {call['result']}")
             print()
 

@@ -20,7 +20,9 @@ def _is_owned_order(order: dict, customer: str) -> bool:
     """Return True when lookup_order found an order belonging to the signed-in customer."""
     if "error" in order:
         return False
-    return str(order.get("customer_email", "")).strip().lower() == customer.strip().lower()
+    cust = customer.strip().lower()
+    email = str(order.get("customer_email", "")).strip().lower()
+    return bool(cust) and email == cust
 
 
 def _resolve_refund_amount(amounts: list[float], amount_paid: float) -> float | None:
